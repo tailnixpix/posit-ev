@@ -28,22 +28,31 @@ def jsonable(v):
     return v
 
 
+MISSING_TEXT = {"", "nan", "none", "null"}
+
+
 def norm(v):
-    """Comparison-only normalization: None/'' equal, ISO dates, UTC timestamps,
-    numbers rounded to 4 decimals, NaN == NaN. Never used for what is saved."""
-    if v is None or v == "":
+    """Comparison-only normalization (never used for what is saved).
+    Missing = None, '', NaN, 'nan', 'None'. 'True'/'False' (any case) -> bool.
+    Numeric strings and numbers -> float rounded to 4 decimals. ISO dates ->
+    date string; ISO timestamps -> UTC. Works on DB/JSON values and CSV text."""
+    if v is None:
         return None
     if isinstance(v, bool):
         return v
     if isinstance(v, Decimal):
         v = float(v)
     if isinstance(v, float):
-        return "NaN" if v != v else round(v, 4)
+        return None if v != v else round(v, 4)
     if isinstance(v, int):
         return round(float(v), 4)
     if isinstance(v, str):
         t = v.strip()
-        try:                                   # ISO timestamp -> UTC
+        if t.lower() in MISSING_TEXT:
+            return None
+        if t.lower() in ("true", "false"):
+            return t.lower() == "true"
+        try:                                   # ISO timestamp -> UTC / date
             dt = datetime.fromisoformat(t.replace("Z", "+00:00"))
             if "T" in t or " " in t:
                 if dt.tzinfo is None:
@@ -53,24 +62,45 @@ def norm(v):
         except ValueError:
             pass
         try:
-            return round(float(t), 4)
+            f = float(t)
+            return None if f != f else round(f, 4)
         except ValueError:
             return t
     return v
 
 
-def diff_rows(db_rows, file_rows, raw_db, limit=10):
-    """Return (real, format_only) difference lists comparing db vs file."""
+def same_json(va, vb):
+    """Exact match for the JSON file (NaN-safe: NaN equals NaN)."""
+    return va == vb or (va != va and vb != vb)
+
+
+def same_csv(va, vb):
+    """Exact match for the CSV file: the cell must be exactly what csv wrote."""
+    return ("" if va is None else str(va)) == vb
+
+
+def diff_rows(db_rows, file_rows, raw_db, same=same_json):
+    """Return (real, format_only) lists of (pick_date, column, db_raw, file_value)."""
     real, fmt = [], []
-    for a, b, raw in zip(db_rows, file_rows, raw_db):
-        for col in a:
-            va, vb = a[col], b.get(col)
-            same_raw = (va == vb) or (va != va and vb != vb)   # NaN-safe
-            if same_raw:
+    for drow, frow, raw in zip(db_rows, file_rows, raw_db):
+        for col in drow:
+            va, vb = drow[col], frow.get(col)
+            if same(va, vb):
                 continue
-            item = (a.get("pick_date"), col, raw.get(col), vb)
+            item = (drow.get("pick_date"), col, raw.get(col), vb)
             (fmt if norm(va) == norm(vb) else real).append(item)
     return real, fmt
+
+
+def report(label, real, fmt):
+    """Print one result block for one file and return True if it passed."""
+    print(f"-- {label}: {len(real)} REAL differences, {len(fmt)} format-only")
+    for title, items in (("REAL", real), ("format-only", fmt)):
+        for d, col, dv, fv in items[:10]:
+            print(f"    [{title}] {d} | {col}: db={dv!r} ({type(dv).__name__})  file={fv!r} ({type(fv).__name__})")
+    print(f"{'OK  ' if not real else 'DIFF'} {label} matches the database"
+          + (" (format-only differences; saved values unchanged)" if fmt and not real else ""))
+    return not real
 
 
 def dump(conn, table):
@@ -166,9 +196,9 @@ def quality(rows):
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--out", default="backups")
-    a = ap.parse_args()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--out", default="backups")
+    args = parser.parse_args()
     url = os.environ.get("DATABASE_URL", "").strip()
     if not url:
         sys.exit("Set DATABASE_URL to the production (public) Postgres URL.")
@@ -176,7 +206,7 @@ def main():
         url = url.replace("postgres://", "postgresql://", 1)
     eng = create_engine(url)
     stamp = date.today().isoformat()
-    os.makedirs(a.out, exist_ok=True)
+    os.makedirs(args.out, exist_ok=True)
 
     with eng.connect() as conn:
         if eng.dialect.name == "postgresql":
@@ -189,7 +219,7 @@ def main():
         raws = {t: raw for t, (_, _, raw) in dumped.items()}
 
     for t, (cols, rows) in data.items():
-        base = os.path.join(a.out, f"{t}_backup_{stamp}")
+        base = os.path.join(args.out, f"{t}_backup_{stamp}")
         with open(base + ".csv", "w", newline="") as f:
             w = csv.DictWriter(f, fieldnames=cols)
             w.writeheader(); w.writerows(rows)
@@ -201,11 +231,11 @@ def main():
     # ---- verify: DB rows vs the exported JSON and CSV files ----
     ok = True
     for t, (cols, db_rows) in data.items():
-        base = os.path.join(a.out, f"{t}_backup_{stamp}")
+        base = os.path.join(args.out, f"{t}_backup_{stamp}")
         file_rows = json.load(open(base + ".json"))["rows"]
         with open(base + ".csv", newline="") as f:
             csv_rows = list(csv.DictReader(f))
-        print(f"\n=== {t}: DB vs JSON file ===")
+        print(f"\n=== {t}: database vs exported files ===")
         if t == "daily_picks":
             a_m, b_m = metrics(db_rows), metrics(file_rows)
             for k in a_m:
@@ -216,19 +246,8 @@ def main():
         same_n = len(db_rows) == len(file_rows) == len(csv_rows)
         ok &= same_n
         print(f"{'OK ' if same_n else 'DIFF'} row counts db={len(db_rows)} json={len(file_rows)} csv={len(csv_rows)}")
-        real, fmt = diff_rows(db_rows, file_rows, raws[t])
-        # CSV: every cell is text, so compare normalized (None and '' equal)
-        for a, c, raw in zip(db_rows, csv_rows, raws[t]):
-            for col in a:
-                if norm(a[col]) != norm(c.get(col)):
-                    real.append((a.get("pick_date"), col + " [csv]", raw.get(col), c.get(col)))
-        for label, items in (("REAL data differences", real), ("format-only differences", fmt)):
-            print(f"{len(items)} {label}")
-            for d, col, dv, fv in items[:10]:
-                print(f"    {d} | {col}: db={dv!r} ({type(dv).__name__})  file={fv!r} ({type(fv).__name__})")
-        ok &= not real
-        print(f"{'OK ' if not real else 'DIFF'} rows identical after normalization"
-              + (f" ({len(fmt)} format-only differences, files keep original values)" if fmt else ""))
+        ok &= report(f"{t} JSON", *diff_rows(db_rows, file_rows, raws[t], same_json))
+        ok &= report(f"{t} CSV", *diff_rows(db_rows, csv_rows, raws[t], same_csv))
 
     if "daily_picks" in data:
         print("\n=== data-quality issues (report only, nothing changed) ===")
