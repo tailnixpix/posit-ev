@@ -305,6 +305,30 @@ class DailyPick(Base):
         )
 
 
+class GradingLog(Base):
+    """
+    Append-only audit trail of every change to a daily pick's result, whether
+    made by scripts/grade_picks.py (source 'odds_api') or by hand in the admin
+    page (source 'manual'). Never updated or deleted.
+    """
+
+    __tablename__ = "grading_log"
+
+    id          = Column(Integer, primary_key=True, index=True)
+    pick_id     = Column(Integer, nullable=True, index=True)   # daily_picks.id
+    pick_date   = Column(Date, nullable=True)
+    team        = Column(String, nullable=True)
+    market      = Column(String, nullable=True)
+    point       = Column(Float, nullable=True)
+    old_result  = Column(String, nullable=True)
+    new_result  = Column(String, nullable=True)
+    home_score  = Column(Float, nullable=True)
+    away_score  = Column(Float, nullable=True)
+    source      = Column(String, nullable=False)               # 'odds_api' | 'manual'
+    note        = Column(String, nullable=True)
+    graded_at   = Column(DateTime(timezone=True), nullable=False)
+
+
 class OddsHistory(Base):
     """
     Append-only ledger of every +EV bet seen at each hourly snapshot.

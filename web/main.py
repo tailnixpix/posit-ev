@@ -68,7 +68,7 @@ _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
-from db.database import DailyPick, EVBetCache, GameSimulation, NewsletterSubscriber, OddsHistory, Pick, PushSubscription, SessionLocal, User, WatchlistEntry, create_tables, ensure_columns  # noqa: E402
+from db.database import DailyPick, EVBetCache, GameSimulation, GradingLog, NewsletterSubscriber, OddsHistory, Pick, PushSubscription, SessionLocal, User, WatchlistEntry, create_tables, ensure_columns  # noqa: E402
 from web.auth import (                                                   # noqa: E402
     router as auth_router,
     create_access_token,
@@ -5139,6 +5139,24 @@ async def admin_mark_unsubscribed(
     return RedirectResponse(url=f"/admin{params}", status_code=303)
 
 
+def _log_manual_grade(db: Session, pick, old_result, new_result, note: str = "") -> None:
+    """Append a grading_log row for a hand edit. Runs in a savepoint so a
+    logging problem can never block or undo the admin's change."""
+    if old_result == new_result and not note:
+        return
+    try:
+        with db.begin_nested():
+            db.add(GradingLog(
+                pick_id=pick.id, pick_date=pick.pick_date, team=pick.team,
+                market=pick.market, point=pick.point,
+                old_result=old_result, new_result=new_result,
+                source="manual", note=note or None,
+                graded_at=datetime.now(timezone.utc),
+            ))
+    except Exception as exc:                       # pragma: no cover
+        log.warning("grading_log write failed: %s", exc)
+
+
 @app.post("/admin/add-pick")
 async def admin_add_pick(
     request:    Request,
@@ -5177,7 +5195,10 @@ async def admin_add_pick(
         existing.book       = book or existing.book
         existing.odds       = odds
         existing.ev_percent = ev_percent
+        _old_res = existing.result
         existing.result     = result
+        db.flush()
+        _log_manual_grade(db, existing, _old_res, result, "admin add-pick (updated existing row)")
         db.commit()
         log.info("Admin updated pick for %s (league=%s)", pd, existing.league)
     else:
@@ -5194,6 +5215,10 @@ async def admin_add_pick(
             result     = result,
             sent_at    = datetime.now(timezone.utc),
         ))
+        db.flush()
+        _new = db.query(DailyPick).filter(DailyPick.pick_date == pd).first()
+        if _new is not None:
+            _log_manual_grade(db, _new, None, result, "admin add-pick (new row)")
         db.commit()
         log.info("Admin added pick for %s (league=%s)", pd, league_val)
     return RedirectResponse(url="/admin", status_code=303)
@@ -5215,9 +5240,13 @@ async def admin_update_pick_result(
     pick = db.query(DailyPick).filter(DailyPick.id == pick_id).first()
     if not pick:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Pick not found")
+    _old_res, _old_league = pick.result, pick.league
     pick.result = result
     if league.strip():                 # only update league when admin explicitly chose one
         pick.league = league.strip()
+    _note = (f"admin pick-result; league {_old_league} -> {pick.league}"
+             if pick.league != _old_league else "admin pick-result")
+    _log_manual_grade(db, pick, _old_res, result, _note if pick.league != _old_league else "")
     db.commit()
     log.info("Admin updated pick %d (%s — %s) result → %s, league → %s",
              pick_id, pick.pick_date, pick.team, result, pick.league)

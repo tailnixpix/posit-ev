@@ -18,6 +18,29 @@ from sqlalchemy import create_engine, inspect, text
 UNIT, BANKROLL = 20.0, 1000.0
 
 
+def central_now():
+    """Current time in US Central (America/Chicago)."""
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo("America/Chicago"))
+    except ImportError:                     # Python < 3.9
+        import pytz
+        return datetime.now(pytz.timezone("America/Chicago"))
+
+
+def unique_base(out_dir, table, now=None):
+    """<out>/<table>_backup_YYYY-MM-DD_HHMM (Central time). If any file with
+    that name already exists, add -2, -3, ... so earlier backups are never
+    overwritten, even within the same minute."""
+    now = now or central_now()
+    stem = os.path.join(out_dir, f"{table}_backup_{now:%Y-%m-%d_%H%M}")
+    base, n = stem, 1
+    while os.path.exists(base + ".csv") or os.path.exists(base + ".json"):
+        n += 1
+        base = f"{stem}-{n}"
+    return base
+
+
 def jsonable(v):
     """Lossless conversion for JSON: dates -> ISO strings, Decimal -> exact
     string. Floats (incl. NaN/inf) are kept as-is; json writes NaN literally."""
@@ -168,6 +191,7 @@ def landing_variant(rows):
 
 def quality(rows):
     issues = defaultdict(list)
+    futures = []  # open futures (league key ends in "_winner"): pending by design, not stale
     seen = defaultdict(list)
     for r in rows:
         tag = f'{r.get("pick_date")} {r.get("team")}'
@@ -176,7 +200,10 @@ def quality(rows):
         if res not in ("won", "lost", "push", "pending"):
             issues["unexpected result value"].append(f'{tag} -> {res!r}')
         if res == "pending" and r.get("pick_date") and str(r["pick_date"]) < date.today().isoformat():
-            issues["past pick still pending"].append(tag)
+            if str(r.get("league") or "").endswith("_winner"):
+                futures.append(f'{r.get("pick_date")} | {r.get("team")} | odds {r.get("odds")}')
+            else:
+                issues["past pick still pending"].append(tag)
         if res in ("won", "lost", "push") and not r.get("odds"):
             issues["settled but odds missing"].append(f'{tag} ({res})')
         if not r.get("league"):
@@ -192,7 +219,7 @@ def quality(rows):
     for d, ids in seen.items():
         if len(ids) > 1:
             issues["duplicate pick_date"].append(f"{d}: ids {ids}")
-    return issues
+    return issues, futures
 
 
 def main():
@@ -205,7 +232,7 @@ def main():
     if url.startswith("postgres://"):
         url = url.replace("postgres://", "postgresql://", 1)
     eng = create_engine(url)
-    stamp = date.today().isoformat()
+    now = central_now()
     os.makedirs(args.out, exist_ok=True)
 
     with eng.connect() as conn:
@@ -218,12 +245,13 @@ def main():
         data = {t: (c, r) for t, (c, r, _) in dumped.items()}
         raws = {t: raw for t, (_, _, raw) in dumped.items()}
 
+    bases = {}
     for t, (cols, rows) in data.items():
-        base = os.path.join(args.out, f"{t}_backup_{stamp}")
-        with open(base + ".csv", "w", newline="") as f:
+        base = bases[t] = unique_base(args.out, t, now)
+        with open(base + ".csv", "x", newline="") as f:          # "x": never overwrite
             w = csv.DictWriter(f, fieldnames=cols)
             w.writeheader(); w.writerows(rows)
-        with open(base + ".json", "w") as f:
+        with open(base + ".json", "x") as f:
             json.dump({"table": t, "exported_at": datetime.now(timezone.utc).isoformat(),
                        "columns": cols, "rows": rows}, f, indent=1)
         print(f"wrote {base}.csv / .json  ({len(rows)} rows, {len(cols)} cols)")
@@ -231,7 +259,7 @@ def main():
     # ---- verify: DB rows vs the exported JSON and CSV files ----
     ok = True
     for t, (cols, db_rows) in data.items():
-        base = os.path.join(args.out, f"{t}_backup_{stamp}")
+        base = bases[t]
         file_rows = json.load(open(base + ".json"))["rows"]
         with open(base + ".csv", newline="") as f:
             csv_rows = list(csv.DictReader(f))
@@ -251,13 +279,17 @@ def main():
 
     if "daily_picks" in data:
         print("\n=== data-quality issues (report only, nothing changed) ===")
-        q = quality(data["daily_picks"][1])
+        q, futures = quality(data["daily_picks"][1])
         for k, v in q.items():
             print(f"- {k}: {len(v)}")
             for x in v[:15]:
                 print("    ", x)
         if not q:
             print("none found")
+        if futures:
+            print(f"- open futures — not stale: {len(futures)}")
+            for x in futures:
+                print("    ", x)
         sizes = {r.get("odds") for r in data["daily_picks"][1]}
         print("\nUnit model used by every formula: $%.0f flat unit, $%.0f bankroll" % (UNIT, BANKROLL))
 

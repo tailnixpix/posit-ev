@@ -37,6 +37,9 @@ def settle(pick, home: str, away: str, home_score: float, away_score: float) -> 
         over = pick.team.lower().startswith("over")
         return "won" if (total > line) == over else "lost"
 
+    if pick.market == "h2h" and _norm(pick.team) == "draw":
+        return "won" if home_score == away_score else "lost"   # Draw pick wins only on a draw
+
     if _norm(pick.team) == _norm(home):
         mine, theirs = home_score, away_score
     elif _norm(pick.team) == _norm(away):

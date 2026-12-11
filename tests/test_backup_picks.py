@@ -39,6 +39,38 @@ class Norm(unittest.TestCase):
                          b.norm("2026-03-01T17:00:00+00:00"))
 
 
+class Filenames(unittest.TestCase):
+    def test_timestamp_in_central_time_and_never_overwrites(self):
+        import re
+        from datetime import datetime as dt
+        from zoneinfo import ZoneInfo
+        now = dt(2026, 12, 10, 14, 32, tzinfo=ZoneInfo("America/Chicago"))
+        with tempfile.TemporaryDirectory() as d:
+            base = b.unique_base(d, "daily_picks", now)
+            self.assertTrue(base.endswith("daily_picks_backup_2026-12-10_1432"))
+            open(base + ".csv", "w").close()
+            second = b.unique_base(d, "daily_picks", now)        # same minute, file exists
+            self.assertNotEqual(base, second)
+            self.assertRegex(os.path.basename(second), r"daily_picks_backup_2026-12-10_1432-2$")
+            later = b.unique_base(d, "picks", now.replace(minute=45))
+            self.assertTrue(later.endswith("picks_backup_2026-12-10_1445"))
+
+    def test_two_runs_same_day_keep_both_backups(self):
+        with tempfile.TemporaryDirectory() as d:
+            dbp = os.path.join(d, "t.db")
+            c = sqlite3.connect(dbp)
+            c.execute("create table daily_picks(id integer primary key,pick_date date,team text,odds integer,result text)")
+            c.execute("insert into daily_picks(pick_date,team,odds,result) values('2026-03-01','A',-110,'won')")
+            c.commit(); c.close()
+            for _ in range(2):
+                subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "backup_picks.py"), "--out", os.path.join(d, "bk")],
+                               env={**os.environ, "DATABASE_URL": f"sqlite:///{dbp}"}, capture_output=True, text=True, check=True)
+            names = sorted(os.listdir(os.path.join(d, "bk")))
+            self.assertEqual(len(names), 4, names)                # 2 runs x (csv + json)
+            import re
+            self.assertTrue(all(re.search(r"_backup_\d{4}-\d{2}-\d{2}_\d{4}", n) for n in names))
+
+
 class Compare(unittest.TestCase):
     def rows(self):
         return [{"pick_date": "2026-03-01", "is_prop": False, "clv_pct": float("nan"),
